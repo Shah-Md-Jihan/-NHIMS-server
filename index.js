@@ -30,13 +30,14 @@ const database = await connectToMongoDB();
 
 const db = client.db("nhims_db");
 const doctorCollection = db.collection("doctor");
+const patientCollection = db.collection("patients");
 
 const patientDb = client.db("user");
 const userCollection = patientDb.collection("user");
 
-app.get("/", (req, res) => {
-  res.send("testing");
-});
+// app.get("/", (req, res) => {
+//   res.send("testing");
+// });
 
 // ------------ doctor application -------------
 
@@ -155,6 +156,32 @@ app.get("/patients", async (req, res) => {
     res.send({ success: false, message: "Failed to fetch patients data" });
   }
 });
+
+
+// ------------------- booking data --------------------------
+
+app.post("/booking" , async(req , res) =>{
+  try{
+
+    const patientInfo = await req.body;
+    patientInfo.status = "pending"
+
+    const insertPatient = patientCollection.insertOne(patientInfo);
+
+    if(insertPatient.acknowledged){
+      res.send({success:true, message:"Booking Success"});
+    }else{
+      res.send({success:false, message:"Booking Failed"})
+    }
+  
+
+
+  }catch(err){
+    res.send({success:false, message:"Failed to booking" })
+  }
+})
+
+
 
 app.listen(port, () => {
   console.log("server is running");
