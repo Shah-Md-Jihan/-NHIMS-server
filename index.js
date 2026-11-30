@@ -94,25 +94,155 @@ app.get("/doctors-applications", async (req, res) => {
 
 // --------- doctor data --------
 
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const yearsOfExperienceAsNumber = {
+  $convert: {
+    input: "$yearsOfExperience",
+    to: "int",
+    onError: 0,
+    onNull: 0,
+  },
+};
+
 app.get("/doctors", async (req, res) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = 6;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(
+      50,
+      Math.max(1, parseInt(req.query.limit, 10) || 6),
+    );
     const skip = (page - 1) * limit;
 
-    const query = { status: "approved" };
+    const conditions = [{ status: "approved" }];
+    const numericConditions = [];
 
-    // 1. Total data count calculation
-    const totalDoctors = await doctorCollection.countDocuments(query);
+    // Split the query on spaces/punctuation and match each word separately so
+    // "Dr. Sumon", "dr.sumon" and "Dr.Sumon" all find the same doctor.
+    const searchTokens =
+      typeof req.query.search === "string"
+        ? req.query.search
+            .split(/[^\p{L}\p{N}]+/u)
+            .filter(Boolean)
+            .slice(0, 10)
+        : [];
 
-    // 2. Fetching 6 items according to page calculation
-    const findResult = await doctorCollection
-      .find(query)
-      .skip(skip)
-      .limit(limit)
-      .toArray();
+    searchTokens.forEach((token) => {
+      const tokenRegex = new RegExp(escapeRegex(token), "i");
+      conditions.push({
+        $or: [
+          { fullName: tokenRegex },
+          { specialization: tokenRegex },
+          { medicalQualification: tokenRegex },
+        ],
+      });
+    });
 
-    // 3. Calculating total pages
+    const specialization =
+      typeof req.query.specialization === "string"
+        ? req.query.specialization.trim()
+        : "";
+    if (specialization) {
+      conditions.push({
+        specialization: new RegExp(`^${escapeRegex(specialization)}$`, "i"),
+      });
+    }
+
+    const experience =
+      typeof req.query.experience === "string" ? req.query.experience : "";
+    if (experience === "0-5") {
+      numericConditions.push({
+        $lte: [yearsOfExperienceAsNumber, 5],
+      });
+    } else if (experience === "5-10") {
+      numericConditions.push({
+        $gt: [yearsOfExperienceAsNumber, 5],
+        $lte: [yearsOfExperienceAsNumber, 10],
+      });
+    } else if (experience === "10+") {
+      numericConditions.push({
+        $gt: [yearsOfExperienceAsNumber, 10],
+      });
+    }
+
+    // Availability is optional in the doctor document; doctors without the
+    // field keep matching so existing records are not hidden.
+    if (req.query.availableToday === "true") {
+      conditions.push({
+        $or: [
+          { availableToday: true },
+          { availableToday: { $exists: false } },
+        ],
+      });
+    }
+
+    if (req.query.acceptingNewPatients === "true") {
+      conditions.push({
+        $or: [
+          { acceptingNewPatients: true },
+          { acceptingNewPatients: { $exists: false } },
+        ],
+      });
+    }
+
+    const charge =
+      typeof req.query.charge === "string" ? req.query.charge : "";
+    const chargeConditions = {
+      free: { $eq: 0 },
+      upTo500: { $lte: 500 },
+      upTo1000: { $lte: 1000 },
+    };
+    const chargeCondition = chargeConditions[charge];
+    if (chargeCondition) {
+      const [operator, value] = Object.entries(chargeCondition)[0];
+      numericConditions.push({
+        [operator]: [{ $ifNull: ["$consultationCharge", 0] }, value],
+      });
+    }
+
+    if (req.query.rating === "4.5+") {
+      numericConditions.push({
+        $gte: [{ $ifNull: ["$rating", 4.9] }, 4.5],
+      });
+    }
+
+    if (numericConditions.length > 0) {
+      conditions.push({
+        $expr:
+          numericConditions.length === 1
+            ? numericConditions[0]
+            : { $and: numericConditions },
+      });
+    }
+
+    const query = { $and: conditions };
+
+    const sort = typeof req.query.sort === "string" ? req.query.sort : "";
+    const pipeline = [{ $match: query }];
+
+    if (sort === "experience") {
+      pipeline.push({
+        $addFields: { sortValue: yearsOfExperienceAsNumber },
+      });
+      pipeline.push({ $sort: { sortValue: -1, _id: 1 } });
+    } else if (sort === "name") {
+      pipeline.push({
+        $addFields: { sortValue: { $toLower: "$fullName" } },
+      });
+      pipeline.push({ $sort: { sortValue: 1, _id: 1 } });
+    }
+
+    pipeline.push({ $skip: skip }, { $limit: limit });
+
+    if (sort === "experience" || sort === "name") {
+      pipeline.push({ $project: { sortValue: 0 } });
+    }
+
+    const [findResult, totalDoctors] = await Promise.all([
+      doctorCollection.aggregate(pipeline).toArray(),
+      doctorCollection.countDocuments(query),
+    ]);
+
     const totalPages = Math.ceil(totalDoctors / limit);
 
     res.send({
@@ -126,7 +256,23 @@ app.get("/doctors", async (req, res) => {
       },
     });
   } catch (err) {
+    console.log(err);
     res.send({ success: false, message: "Failed to fetch doctors data" });
+  }
+});
+
+// ------------- doctor profile by signed-in user ----------------
+
+app.get("/doctors/user/:userId", async (req, res) => {
+  try {
+    const doctor = await doctorCollection.findOne({
+      userId: req.params.userId,
+    });
+
+    res.send({ success: true, data: doctor });
+  } catch (err) {
+    console.log(err);
+    res.send({ success: false, message: "Failed to fetch doctor profile" });
   }
 });
 
@@ -163,7 +309,7 @@ app.get("/patients", async (req, res) => {
 app.post("/booking" , async(req , res) =>{
   try{
 
-    const patientInfo = await req.body;
+    const patientInfo = req.body;
     patientInfo.status = "pending"
 
     const insertPatient = patientCollection.insertOne(patientInfo);
@@ -181,6 +327,21 @@ app.post("/booking" , async(req , res) =>{
   }
 })
 
+
+// ------------------------ mypatient -------------------
+
+
+app.get("/my-patients/:id", async (req, res) => {
+  try {
+    const id = req.params.id;
+
+    const patients = await patientCollection.find({ doctorId: id }).toArray();
+
+    res.send({ success: true, message: "Patients data fetched", data: patients });
+  } catch (err) {
+    res.send({ success: false, message: "Patient data load failed" });
+  }
+});
 
 
 app.listen(port, () => {
