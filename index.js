@@ -4,51 +4,47 @@ import "dotenv/config";
 import { MongoClient, ObjectId } from "mongodb";
 
 const port = process.env.PORT || 5000;
-
 const app = express();
 
 app.use(cors());
 app.use(express.json());
 
-// --------------- connect to database ----------------
+// --------------- Connect to MongoDB (Cached Client) ----------------
 
-const client = new MongoClient(
-  `mongodb+srv://${process.env.MONGODB_USER}:${process.env.MONGODB_PASSWORD}@nhims.gtpblyz.mongodb.net/`,
-);
+const uri = `mongodb+srv://${process.env.MONGODB_USER}:${process.env.MONGODB_PASSWORD}@nhims.gtpblyz.mongodb.net/`;
 
-export async function connectToMongoDB() {
-  try {
-    await client.connect();
-    console.log("You successfully connected to MongoDB!");
-    return client;
-  } catch (err) {
-    console.dir(err);
-  }
+let client;
+let clientPromise;
+
+if (!global._mongoClientPromise) {
+  client = new MongoClient(uri);
+  global._mongoClientPromise = client.connect();
 }
+clientPromise = global._mongoClientPromise;
 
-const database = await connectToMongoDB();
+// Collections Helper
+const getCollections = async () => {
+  const connectedClient = await clientPromise;
+  const db = connectedClient.db("nhims_db");
+  const patientDb = connectedClient.db("user");
 
-const db = client.db("nhims_db");
-const doctorCollection = db.collection("doctor");
-const patientCollection = db.collection("patients");
-const patientRecordCollection = db.collection("patient_records");
-const contactCollection = db.collection("contact_messages");
+  return {
+    doctorCollection: db.collection("doctor"),
+    patientCollection: db.collection("patients"),
+    patientRecordCollection: db.collection("patient_records"),
+    contactCollection: db.collection("contact_messages"),
+    hospitalCollection: db.collection("hospital-info"),
+    prescriptionCollection: db.collection("prescriptions"),
+    auditLogCollection: db.collection("audit_logs"),
+    settingsCollection: db.collection("system_settings"),
+    userCollection: patientDb.collection("user"),
+  };
+};
 
-const hospitalCollection = db.collection("hospital-info")
-const prescriptionCollection = db.collection("prescriptions");
+// ---------------- Unique ID Helpers ----------------
 
-const patientDb = client.db("user");
-const userCollection = patientDb.collection("user");
-const auditLogCollection = db.collection("audit_logs");
-const settingsCollection = db.collection("system_settings");
-
-// ---------------- unique id helpers ----------------
-
-// Adds a leading zero when a number has only one digit (5 -> "05").
 const padNumber = (value) => String(value).padStart(2, "0");
 
-// Booking id = NHIMS + patient initial + day + month + order.
-// Example: Rahim books as the 3rd patient on 5 December -> NHIMSR051203
 const makeBookingId = (patientName, order) => {
   const now = new Date();
   const initial =
@@ -59,8 +55,6 @@ const makeBookingId = (patientName, order) => {
   )}${padNumber(order)}`;
 };
 
-// Doctor id = NHIMSDOC + day + month + hour + minute + order.
-// Example: 3rd doctor registers on 5 December at 14:30 -> NHIMSDOC0512143003
 const makeDoctorId = (order) => {
   const now = new Date();
 
@@ -71,9 +65,9 @@ const makeDoctorId = (order) => {
   )}`;
 };
 
-// better-auth stores the user _id as an ObjectId, so role changes must wrap it.
 const setUserRole = async (userId, role) => {
   if (!userId || !ObjectId.isValid(userId)) return false;
+  const { userCollection } = await getCollections();
 
   const result = await userCollection.updateOne(
     { _id: new ObjectId(userId) },
@@ -83,12 +77,10 @@ const setUserRole = async (userId, role) => {
   return result.matchedCount > 0;
 };
 
-// ------------------- audit log + system settings helpers -------------------
+// ------------------- Audit Log + System Settings Helpers -------------------
 
 const VALID_ROLES = ["admin", "patient", "doctor", "hospital"];
 
-// Writes an append-only audit entry. Actor details are supplied by the client
-// because this API does not authenticate requests; they are informational.
 const logAudit = async ({
   action,
   actorId = null,
@@ -99,6 +91,7 @@ const logAudit = async ({
   details = "",
 }) => {
   try {
+    const { auditLogCollection } = await getCollections();
     await auditLogCollection.insertOne({
       action,
       actorId,
@@ -133,6 +126,7 @@ const defaultSettings = {
 };
 
 const getSystemSettings = async () => {
+  const { settingsCollection } = await getCollections();
   const saved = await settingsCollection.findOne({ key: SETTINGS_KEY });
 
   return {
@@ -154,26 +148,20 @@ const sanitizeUser = (user) => ({
   updatedAt: user.updatedAt ?? null,
 });
 
-// app.get("/", (req, res) => {
-//   res.send("testing");
-// });
-
-// ------------ doctor application -------------
+// ------------ Doctor Application -------------
 
 app.post("/doctor", async (req, res) => {
   try {
+    const { doctorCollection } = await getCollections();
     const doctorData = req.body;
-    const createAt = new Date();
-    const status = "pending";
-    doctorData.createAt = createAt;
-    doctorData.status = status;
+    doctorData.createAt = new Date();
+    doctorData.status = "pending";
 
     const doctorExits = await doctorCollection.findOne({
       userId: doctorData.userId,
     });
 
     if (!doctorExits) {
-      // Give the new doctor a readable id that starts from 1.
       const totalDoctors = await doctorCollection.countDocuments();
       doctorData.doctorId = makeDoctorId(totalDoctors + 1);
 
@@ -199,13 +187,13 @@ app.post("/doctor", async (req, res) => {
     }
   } catch (err) {
     console.log(err);
+    res.status(500).send({ success: false, message: "Internal server error" });
   }
 });
 
-// doctor application data
-
 app.get("/doctors-applications", async (req, res) => {
   try {
+    const { doctorCollection } = await getCollections();
     const findResult = await doctorCollection.find().toArray();
     res.send({ success: true, data: findResult });
   } catch (err) {
@@ -216,11 +204,9 @@ app.get("/doctors-applications", async (req, res) => {
   }
 });
 
-// Approve / reject / reset a doctor application. Approving promotes the
-// linked user account to the doctor role; any other status returns it to
-// patient so an unapproved doctor cannot use the doctor workspace.
 app.patch("/doctors-applications/:id", async (req, res) => {
   try {
+    const { doctorCollection } = await getCollections();
     const { id } = req.params;
     const status =
       typeof req.body?.status === "string"
@@ -287,7 +273,7 @@ app.patch("/doctors-applications/:id", async (req, res) => {
   }
 });
 
-// --------- doctor data --------
+// --------- Doctor Data --------
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -302,6 +288,7 @@ const yearsOfExperienceAsNumber = {
 
 app.get("/doctors", async (req, res) => {
   try {
+    const { doctorCollection } = await getCollections();
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(
       50,
@@ -312,8 +299,6 @@ app.get("/doctors", async (req, res) => {
     const conditions = [{ status: "approved" }];
     const numericConditions = [];
 
-    // Split the query on spaces/punctuation and match each word separately so
-    // "Dr. Sumon", "dr.sumon" and "Dr.Sumon" all find the same doctor.
     const searchTokens =
       typeof req.query.search === "string"
         ? req.query.search
@@ -371,8 +356,6 @@ app.get("/doctors", async (req, res) => {
       });
     }
 
-    // Availability is optional in the doctor document; doctors without the
-    // field keep matching so existing records are not hidden.
     if (req.query.availableToday === "true") {
       conditions.push({
         $or: [
@@ -422,7 +405,6 @@ app.get("/doctors", async (req, res) => {
     }
 
     const query = { $and: conditions };
-
     const sort = typeof req.query.sort === "string" ? req.query.sort : "";
     const pipeline = [{ $match: query }];
 
@@ -454,7 +436,6 @@ app.get("/doctors", async (req, res) => {
 
     const totalPages = Math.ceil(totalDoctors / limit);
 
-    // The filter panel shows every hospital, not only the ones on this page.
     const hospitals = hospitalNames
       .filter((name) => typeof name === "string" && name.trim())
       .sort();
@@ -472,14 +453,15 @@ app.get("/doctors", async (req, res) => {
     });
   } catch (err) {
     console.log(err);
-    res.send({ success: false, message: "Failed to fetch doctors data" });
+    res.status(500).send({ success: false, message: "Failed to fetch doctors data" });
   }
 });
 
-// ------------- doctor profile by signed-in user ----------------
+// ------------- Doctor Profile By Signed-In User ----------------
 
 app.get("/doctors/user/:userId", async (req, res) => {
   try {
+    const { doctorCollection } = await getCollections();
     const doctor = await doctorCollection.findOne({
       userId: req.params.userId,
     });
@@ -487,46 +469,46 @@ app.get("/doctors/user/:userId", async (req, res) => {
     res.send({ success: true, data: doctor });
   } catch (err) {
     console.log(err);
-    res.send({ success: false, message: "Failed to fetch doctor profile" });
+    res.status(500).send({ success: false, message: "Failed to fetch doctor profile" });
   }
 });
 
-// --------------------- doctors details --------------------------
+// --------------------- Doctors Details --------------------------
 
 app.get("/doctors/:id", async (req, res) => {
   try {
-    const { id } = await req.params;
+    const { doctorCollection } = await getCollections();
+    const { id } = req.params;
     const query = { _id: new ObjectId(id), status: "approved" };
 
     const result = await doctorCollection.findOne(query);
 
-    res.send({success:true, message:"Success" , data:result});
-
+    res.send({ success: true, message: "Success", data: result });
   } catch (err) {
-    res.send({ success: false, message: "Failed to fetch doctors data" });
+    res.status(500).send({ success: false, message: "Failed to fetch doctors data" });
   }
 });
 
-// ----------------- Patient data -----------------
+// ----------------- Patient Data -----------------
 
 app.get("/patients", async (req, res) => {
   try {
+    const { userCollection } = await getCollections();
     const findResult = await userCollection.find({ role: "patient" }).toArray();
     res.send({ success: true, data: findResult });
   } catch (err) {
-    res.send({ success: false, message: "Failed to fetch patients data" });
+    res.status(500).send({ success: false, message: "Failed to fetch patients data" });
   }
 });
 
-
-// ------------------- booking data --------------------------
+// ------------------- Booking Data --------------------------
 
 app.post("/booking", async (req, res) => {
   try {
+    const { patientCollection } = await getCollections();
     const bookingData = req.body;
     const now = new Date().toISOString();
 
-    // The order number keeps the ids unique: total bookings + 1.
     const totalBookings = await patientCollection.countDocuments();
 
     const newBooking = {
@@ -550,7 +532,6 @@ app.post("/booking", async (req, res) => {
         details: `Appointment ${newBooking.bookingId} requested`,
       });
 
-      // The saved booking is sent back so the patient can open the summary.
       res.send({
         success: true,
         message: "Booking Success",
@@ -565,9 +546,9 @@ app.post("/booking", async (req, res) => {
   }
 });
 
-// One booking, used by the patient appointment summary page.
 app.get("/bookings/:id", async (req, res) => {
   try {
+    const { patientCollection } = await getCollections();
     const { id } = req.params;
 
     if (!ObjectId.isValid(id)) {
@@ -598,26 +579,24 @@ app.get("/bookings/:id", async (req, res) => {
   }
 });
 
-
-// ------------------------ mypatient -------------------
-
+// ------------------------ My Patient -------------------
 
 app.get("/my-patients/:id", async (req, res) => {
   try {
+    const { patientCollection } = await getCollections();
     const id = req.params.id;
 
     const patients = await patientCollection.find({ doctorId: id }).toArray();
 
     res.send({ success: true, message: "Patients data fetched", data: patients });
   } catch (err) {
-    res.send({ success: false, message: "Patient data load failed" });
+    res.status(500).send({ success: false, message: "Patient data load failed" });
   }
 });
 
-// ------------------- approve / reject patient ----------------
-
 app.patch("/my-patients/:id/status", async (req, res) => {
   try {
+    const { patientCollection } = await getCollections();
     const { id } = req.params;
     const { status, doctorId } = req.body;
 
@@ -678,10 +657,11 @@ app.patch("/my-patients/:id/status", async (req, res) => {
   }
 });
 
-// ------------- shared patient records (all doctors) ----------
+// ------------- Shared Patient Records (All Doctors) ----------
 
 app.get("/patient-records/:patientId", async (req, res) => {
   try {
+    const { patientRecordCollection } = await getCollections();
     const record = await patientRecordCollection.findOne({
       patientId: req.params.patientId,
     });
@@ -705,6 +685,7 @@ app.get("/patient-records/:patientId", async (req, res) => {
 
 app.post("/patient-records/:patientId/tests", async (req, res) => {
   try {
+    const { patientRecordCollection } = await getCollections();
     const { name, result, reportUrl, doctorId, doctorName } = req.body;
 
     if (!name || !name.trim()) {
@@ -753,6 +734,7 @@ app.post("/patient-records/:patientId/tests", async (req, res) => {
 
 app.post("/patient-records/:patientId/notes", async (req, res) => {
   try {
+    const { patientRecordCollection } = await getCollections();
     const { text, doctorId, doctorName } = req.body;
 
     if (!text || !text.trim()) {
@@ -797,11 +779,11 @@ app.post("/patient-records/:patientId/notes", async (req, res) => {
   }
 });
 
-// ------------- patient history from bookings ------------------
-// All visits for one patient, across every doctor, newest first.
+// ------------- Patient History From Bookings ------------------
 
 app.get("/patient-history/:patientId", async (req, res) => {
   try {
+    const { patientCollection } = await getCollections();
     const bookings = await patientCollection
       .find({ patient: req.params.patientId })
       .sort({ bookingDate: -1, createdAt: -1 })
@@ -821,12 +803,11 @@ app.get("/patient-history/:patientId", async (req, res) => {
   }
 });
 
-// --------- medical records stored on the booking --------------
-// Adds/updates the doctor's notes, tests, and custom fields on one
-// existing booking document. Other doctors' bookings are read-only.
+// --------- Medical Records Stored On The Booking --------------
 
 app.patch("/bookings/:id/medical", async (req, res) => {
   try {
+    const { patientCollection } = await getCollections();
     const { id } = req.params;
     const {
       currentSituation,
@@ -959,10 +940,11 @@ app.patch("/bookings/:id/medical", async (req, res) => {
   }
 });
 
-// ---------------------- contact messages -----------------------
+// ---------------------- Contact Messages -----------------------
 
 app.post("/contact", async (req, res) => {
   try {
+    const { contactCollection } = await getCollections();
     const { name, email, subject, message } = req.body;
 
     if (
@@ -1014,65 +996,70 @@ app.post("/contact", async (req, res) => {
   }
 });
 
+// --------------------- Hospital Info ---------------------
 
-// --------------------- hospital info ---------------------
-
-app.post("/hospitals", async(req , res) =>{
-  try{ 
-
-    const randomNum = Math.floor(Math.random() * 1000000).toString().padStart(6, '0');
+app.post("/hospitals", async (req, res) => {
+  try {
+    const { hospitalCollection } = await getCollections();
+    const randomNum = Math.floor(Math.random() * 1000000).toString().padStart(6, "0");
     const timeStamp = Date.now().toString().slice(-6);
     const hospitalId = `NHIMS${randomNum}${timeStamp}`;
 
-    // 2. Prepare payload without mutating req.body directly
     const hospitalData = {
       ...req.body,
       hospitalId,
       status: "pending",
-      createdAt: new Date()
+      createdAt: new Date(),
     };
 
     const result = await hospitalCollection.insertOne(hospitalData);
-    console.log(result)
-    if(result.acknowledged){
-      res.send({success:true, message:"Hospital registration successful"})
-    }else{
-      res.send({success:false, message:"Hospital registration failed"})
+    if (result.acknowledged) {
+      res.send({ success: true, message: "Hospital registration successful" });
+    } else {
+      res.send({ success: false, message: "Hospital registration failed" });
     }
-
-  }catch(err){
-    res.send({success:false, message:"Failed to hospital registration"})
+  } catch (err) {
+    res.status(500).send({ success: false, message: "Failed to hospital registration" });
   }
-})
+});
 
+// ----------------------------- Hospital For Admin ---------------------------
 
-
-// ----------------------------- hospital for admin ---------------------------
-
-app.get("/hospitals-registration", async(req , res) =>{
-
-  try{
-
-     const findResult = await hospitalCollection.find().toArray();
-     res.send({success:true, message:"Hospital registration data fetched successfully", data:findResult})
-
-  }catch(err){
-    res.send({success:false, message:"Failed to fetch hospital registration data"})
+app.get("/hospitals-registration", async (req, res) => {
+  try {
+    const { hospitalCollection } = await getCollections();
+    const findResult = await hospitalCollection.find().toArray();
+    res.send({
+      success: true,
+      message: "Hospital registration data fetched successfully",
+      data: findResult,
+    });
+  } catch (err) {
+    res.status(500).send({
+      success: false,
+      message: "Failed to fetch hospital registration data",
+    });
   }
+});
 
-})
-
-app.patch("/hospitals-registration/:id", async(req , res) =>{
-  try{
+app.patch("/hospitals-registration/:id", async (req, res) => {
+  try {
+    const { hospitalCollection, userCollection } = await getCollections();
     const { id } = req.params;
-    const status = typeof req.body?.status === "string" ? req.body.status.toLowerCase() : "";
+    const status =
+      typeof req.body?.status === "string" ? req.body.status.toLowerCase() : "";
 
-    if(!ObjectId.isValid(id)){
-      return res.status(400).send({success:false, message:"Invalid hospital registration id"});
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .send({ success: false, message: "Invalid hospital registration id" });
     }
 
-    if(status !== "approved" && status !== "rejected"){
-      return res.status(400).send({success:false, message:"Status must be either approved or rejected"});
+    if (status !== "approved" && status !== "rejected") {
+      return res.status(400).send({
+        success: false,
+        message: "Status must be either approved or rejected",
+      });
     }
 
     const objectId = new ObjectId(id);
@@ -1082,20 +1069,19 @@ app.patch("/hospitals-registration/:id", async(req , res) =>{
         $set: {
           status,
           reviewedAt: new Date(),
-          reviewedBy: req.body?.reviewedBy ?? null
-        }
-      }
+          reviewedBy: req.body?.reviewedBy ?? null,
+        },
+      },
     );
 
-    if(updateResult.matchedCount === 0){
-      return res.status(404).send({success:false, message:"Hospital registration not found"});
+    if (updateResult.matchedCount === 0) {
+      return res
+        .status(404)
+        .send({ success: false, message: "Hospital registration not found" });
     }
 
     const updatedHospital = await hospitalCollection.findOne({ _id: objectId });
 
-    // The registrant becomes the hospital admin once the registration is
-    // approved. Rejecting only reverts an existing hospital account, so an
-    // unrelated admin is never downgraded.
     if (updatedHospital?.userId) {
       if (status === "approved") {
         await setUserRole(updatedHospital.userId, "hospital");
@@ -1116,40 +1102,47 @@ app.patch("/hospitals-registration/:id", async(req , res) =>{
     });
 
     return res.send({
-      success:true,
-      message:`Hospital registration ${status}`,
-      data:updatedHospital
+      success: true,
+      message: `Hospital registration ${status}`,
+      data: updatedHospital,
     });
-
-  }catch(err){
+  } catch (err) {
     console.error("Failed to update hospital registration:", err);
-    return res.status(500).send({success:false, message:"Failed to update hospital registration"});
+    return res.status(500).send({
+      success: false,
+      message: "Failed to update hospital registration",
+    });
   }
-})
-  
+});
 
-// --------------------------- hospital data ----------------
+// --------------------------- Hospital Data ----------------
 
-app.get("/hospitals", async(req , res) =>{
-
-  try{
-
-      const findResult = await hospitalCollection.find({status:"approved"}).toArray();
-      res.send({success:true, message:"Hospital data fetched successfully", data:findResult})
-
-  }catch(err){
-    res.send({success:false, message:"Failed to fetch hospital data"})
+app.get("/hospitals", async (req, res) => {
+  try {
+    const { hospitalCollection } = await getCollections();
+    const findResult = await hospitalCollection
+      .find({ status: "approved" })
+      .toArray();
+    res.send({
+      success: true,
+      message: "Hospital data fetched successfully",
+      data: findResult,
+    });
+  } catch (err) {
+    res.status(500).send({ success: false, message: "Failed to fetch hospital data" });
   }
+});
 
-})
-
-
-// ------------------- patient lookup by readable id -----------------
-// Doctors and hospitals can search the full history with the patient's
-// readable NHIMS id instead of the database ObjectId.
+// ------------------- Patient Lookup By Readable ID -----------------
 
 app.get("/patient-history-by-id/:patientId", async (req, res) => {
   try {
+    const {
+      userCollection,
+      patientCollection,
+      patientRecordCollection,
+      prescriptionCollection,
+    } = await getCollections();
     const code = String(req.params.patientId || "").trim();
 
     if (!code) {
@@ -1210,7 +1203,7 @@ app.get("/patient-history-by-id/:patientId", async (req, res) => {
   }
 });
 
-// ----------------------- e-prescriptions ----------------------
+// ----------------------- E-Prescriptions ----------------------
 
 const normalizeMedicines = (medicines) => {
   if (!Array.isArray(medicines)) return [];
@@ -1235,6 +1228,7 @@ const normalizeMedicines = (medicines) => {
 
 app.post("/prescriptions", async (req, res) => {
   try {
+    const { prescriptionCollection } = await getCollections();
     const {
       bookingId,
       patientId,
@@ -1302,6 +1296,7 @@ app.post("/prescriptions", async (req, res) => {
 
 app.get("/prescriptions/doctor/:doctorId", async (req, res) => {
   try {
+    const { prescriptionCollection } = await getCollections();
     const prescriptions = await prescriptionCollection
       .find({ doctorId: req.params.doctorId })
       .sort({ createdAt: -1 })
@@ -1317,6 +1312,7 @@ app.get("/prescriptions/doctor/:doctorId", async (req, res) => {
 
 app.get("/prescriptions/patient/:patientId", async (req, res) => {
   try {
+    const { prescriptionCollection } = await getCollections();
     const prescriptions = await prescriptionCollection
       .find({ patientId: req.params.patientId })
       .sort({ createdAt: -1 })
@@ -1330,12 +1326,11 @@ app.get("/prescriptions/patient/:patientId", async (req, res) => {
   }
 });
 
-// ------------------- hospital admin workspace ------------------
-// The hospital registrant is the hospital admin. These endpoints scope
-// everything to the hospital they registered.
+// ------------------- Hospital Admin Workspace ------------------
 
 const getHospitalForUser = async (userId) => {
   if (!userId) return null;
+  const { hospitalCollection } = await getCollections();
 
   return (
     (await hospitalCollection.findOne({ userId, status: "approved" })) ||
@@ -1345,6 +1340,8 @@ const getHospitalForUser = async (userId) => {
 
 app.get("/hospital-admin/:userId", async (req, res) => {
   try {
+    const { doctorCollection, patientCollection, userCollection } =
+      await getCollections();
     const hospital = await getHospitalForUser(req.params.userId);
 
     if (!hospital) {
@@ -1424,6 +1421,7 @@ app.get("/hospital-admin/:userId", async (req, res) => {
 
 app.post("/hospital-doctors", async (req, res) => {
   try {
+    const { doctorCollection } = await getCollections();
     const {
       hospitalId,
       hospitalName,
@@ -1499,6 +1497,7 @@ app.post("/hospital-doctors", async (req, res) => {
 
 app.delete("/hospital-doctors/:id", async (req, res) => {
   try {
+    const { doctorCollection } = await getCollections();
     const { id } = req.params;
     const hospitalId =
       typeof req.query.hospitalId === "string" ? req.query.hospitalId : "";
@@ -1545,10 +1544,7 @@ app.delete("/hospital-doctors/:id", async (req, res) => {
   }
 });
 
-// ------------------- admin workspace --------------------------
-// The admin dashboard reads aggregated counts and the management tables.
-// The API has no request authentication, so these endpoints are only
-// protected by the client-side admin workspace.
+// ------------------- Admin Workspace --------------------------
 
 const countByStatus = (rows) => {
   const counts = { total: 0, pending: 0, approved: 0, rejected: 0 };
@@ -1586,6 +1582,15 @@ const countUsersByRole = (rows) => {
 
 app.get("/admin/overview", async (req, res) => {
   try {
+    const {
+      userCollection,
+      doctorCollection,
+      hospitalCollection,
+      patientCollection,
+      prescriptionCollection,
+      auditLogCollection,
+    } = await getCollections();
+
     const [
       userRows,
       doctorRows,
@@ -1649,6 +1654,7 @@ app.get("/admin/overview", async (req, res) => {
 
 app.get("/admin/users", async (req, res) => {
   try {
+    const { userCollection } = await getCollections();
     const role =
       typeof req.query.role === "string" ? req.query.role.trim() : "";
     const search =
@@ -1689,6 +1695,7 @@ app.get("/admin/users", async (req, res) => {
 
 app.patch("/admin/users/:id/role", async (req, res) => {
   try {
+    const { userCollection } = await getCollections();
     const { id } = req.params;
     const role =
       typeof req.body?.role === "string" ? req.body.role.toLowerCase() : "";
@@ -1747,6 +1754,7 @@ app.patch("/admin/users/:id/role", async (req, res) => {
 
 app.get("/admin/audit-logs", async (req, res) => {
   try {
+    const { auditLogCollection } = await getCollections();
     const limit = Math.min(
       200,
       Math.max(1, parseInt(req.query.limit, 10) || 100),
@@ -1784,6 +1792,7 @@ app.get("/admin/settings", async (req, res) => {
 
 app.patch("/admin/settings", async (req, res) => {
   try {
+    const { settingsCollection } = await getCollections();
     const body = req.body ?? {};
     const updates = {};
 
@@ -1859,6 +1868,7 @@ app.patch("/admin/settings", async (req, res) => {
 
 app.get("/bookings", async (req, res) => {
   try {
+    const { patientCollection } = await getCollections();
     const limit = Math.min(
       500,
       Math.max(1, parseInt(req.query.limit, 10) || 200),
@@ -1878,8 +1888,11 @@ app.get("/bookings", async (req, res) => {
   }
 });
 
-app.listen(port, () => {
-  console.log(`Server is running on port ${port}`);
-})
+// Local Development
+if (process.env.NODE_ENV !== "production") {
+  app.listen(port, () => {
+    console.log(`Server is running on port ${port}`);
+  });
+}
 
 export default app;
